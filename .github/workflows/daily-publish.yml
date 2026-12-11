@@ -2,9 +2,11 @@ name: Daily Instagram Auto-Publish (10:00 AM PT)
 
 on:
   schedule:
-    # Runs at 17:00 UTC (10:00 AM PDT) and 18:00 UTC (10:00 AM PST);
-    # the script checks America/Los_Angeles hour == 10 so it triggers once daily year-round.
-    - cron: "0 17,18 * * *"
+    # Off-peak minutes (:13) across 17:00, 18:00, and 19:00 UTC so that:
+    # - Daylight Saving Time (PDT vs PST) is handled automatically
+    # - Even if GitHub delays a cron tick by 1+ hours, the post STILL publishes
+    # - published_log.json prevents any duplicate publishing
+    - cron: "13 17,18,19 * * *"
   workflow_dispatch:
     inputs:
       target_date:
@@ -17,14 +19,17 @@ on:
         required: false
         default: false
 
+permissions:
+  contents: write
+
 jobs:
   publish:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout schedule.json
+      - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Publish scheduled post matching today (PT)
+      - name: Publish due posts for today (PT) with deduplication
         env:
           MAKE_IG_WEBHOOK_URL: ${{ secrets.MAKE_IG_WEBHOOK_URL }}
           EVENT_NAME: ${{ github.event_name }}
@@ -38,30 +43,41 @@ jobs:
           import sys
           import urllib.error
           import urllib.request
+          from pathlib import Path
           from zoneinfo import ZoneInfo
 
           tz = ZoneInfo("America/Los_Angeles")
           now_pt = datetime.datetime.now(tz)
+          now_utc = datetime.datetime.now(datetime.timezone.utc)
           event_name = os.environ.get("EVENT_NAME", "")
           target_date = os.environ.get("INPUT_TARGET_DATE", "").strip()
           dry_run = os.environ.get("INPUT_DRY_RUN", "false").lower() == "true"
 
-          # On scheduled cron runs, guard against DST double-firing: run only in the 10 AM PT hour.
-          if event_name == "schedule" and now_pt.hour != 10:
-              print(f"Skipping non-10AM PT cron tick (current PT time: {now_pt.isoformat()}).")
+          # On scheduled runs, wait until at least 10:00 AM PT, but NEVER skip if delayed past 10:59 AM PT!
+          if event_name == "schedule" and now_pt.hour < 10:
+              print(f"Before 10:00 AM PT ({now_pt.isoformat()}). Waiting for 10 AM+ PT window.")
               sys.exit(0)
 
           if not target_date:
               target_date = now_pt.strftime("%Y-%m-%d")
 
+          log_path = Path("published_log.json")
+          if log_path.exists():
+              pub_data = json.loads(log_path.read_text(encoding="utf-8"))
+          else:
+              pub_data = {"published": []}
+          published_ids = {item["id"] for item in pub_data.get("published", [])}
+
           print(f"Checking schedule.json for publish_date={target_date} (PT now: {now_pt.isoformat()}, dry_run={dry_run})")
 
-          with open("schedule.json", "r", encoding="utf-8") as f:
-              data = json.load(f)
+          schedule = json.loads(Path("schedule.json").read_text(encoding="utf-8"))
+          matches = [
+              p for p in schedule.get("posts", [])
+              if p.get("publish_date") == target_date and p.get("id") not in published_ids
+          ]
 
-          matches = [p for p in data.get("posts", []) if p.get("publish_date") == target_date]
           if not matches:
-              print(f"No posts scheduled for {target_date}. Exiting cleanly.")
+              print(f"No unpublished posts scheduled for {target_date}. Exiting cleanly.")
               sys.exit(0)
 
           webhook_url = os.environ.get("MAKE_IG_WEBHOOK_URL", "").strip()
@@ -69,6 +85,7 @@ jobs:
               print("ERROR: MAKE_IG_WEBHOOK_URL repository secret is not configured.", file=sys.stderr)
               sys.exit(1)
 
+          changed = False
           for post in matches:
               payload = {
                   "post_type": post["post_type"],
@@ -78,7 +95,7 @@ jobs:
                   "share_to_feed": bool(post.get("share_to_feed", True)),
                   "carousel_urls": post.get("carousel_urls", []),
               }
-              print(f"Matched [{post['post_type']}] {post.get('title')} ({post['media_url']})")
+              print(f"Matched [{post['post_type']}] {post.get('id')} — {post.get('title')}")
               if dry_run:
                   print("DRY RUN OK — secret present, valid JSON payload ready (not sent).")
                   continue
@@ -89,7 +106,7 @@ jobs:
                   data=body,
                   headers={
                       "Content-Type": "application/json",
-                      "User-Agent": "GoodIdeaCargo-GitHubActions/1.0",
+                      "User-Agent": "GoodIdeaCargo-GitHubActions/1.1",
                   },
                   method="POST",
               )
@@ -97,8 +114,27 @@ jobs:
                   with urllib.request.urlopen(req, timeout=180) as resp:
                       resp_text = resp.read().decode("utf-8", errors="replace")
                       print(f"Make.com HTTP {resp.status}: {resp_text}")
+                      pub_data.setdefault("published", []).append({
+                          "id": post["id"],
+                          "published_at_utc": now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                          "ig_response": resp_text[:500],
+                      })
+                      changed = True
               except urllib.error.HTTPError as e:
                   err_text = e.read().decode("utf-8", errors="replace")
                   print(f"Make.com HTTP Error {e.code}: {err_text}", file=sys.stderr)
                   sys.exit(1)
+
+          if changed:
+              log_path.write_text(json.dumps(pub_data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
           PY
+
+      - name: Commit published_log.json if updated
+        run: |
+          if ! git diff --quiet published_log.json; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add published_log.json
+            git commit -m "Record published Instagram post(s) [skip ci]"
+            git push
+          fi
