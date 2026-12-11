@@ -4,6 +4,11 @@
       "id": "2026-12-09-rate-con-reel-01",
       "published_at_utc": "2026-12-09T18:54:00Z",
       "ig_response": "{\"status\":\"published\",\"post_type\":\"reel\",\"id\":\"18128258575902245\"}"
+    },
+    {
+      "id": "2026-12-10-friday-direct-deposit",
+      "published_at_utc": "2026-12-11T16:21:00Z",
+      "ig_response": "{\"status\":\"published\",\"post_type\":\"photo\",\"id\":\"18001135935022011\"}"
     }
   ]
 }
